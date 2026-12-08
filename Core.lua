@@ -1,11 +1,41 @@
 -- RemainingCastCount - Core
--- Zeigt unten rechts an jedem Aktionsbutton, wie oft der Zauber mit dem aktuellen Mana noch gewirkt werden kann.
+-- Zeigt unten rechts an jedem Aktionsbutton, wie oft der Zauber mit der aktuellen
+-- Ressource (Mana, Wut, Energie, ...) noch gewirkt werden kann.
 
 local ADDON_NAME, ns = ...
 local L = ns.L
 
-local MANA  = (Enum and Enum.PowerType and Enum.PowerType.Mana) or 0
-local floor = math.floor
+local PT    = (Enum and Enum.PowerType) or {}
+local MANA  = PT.Mana or 0
+local floor, ceil = math.floor, math.ceil
+
+-- Unterstützte Ressourcen: Typ -> Token (wie in UNIT_POWER_FREQUENT und GetSpellPowerCost().name)
+local POWER_TOKENS = {
+    [MANA]               = "MANA",
+    [PT.Rage or 1]       = "RAGE",
+    [PT.Focus or 2]      = "FOCUS",
+    [PT.Energy or 3]     = "ENERGY",
+    [PT.RunicPower or 6] = "RUNIC_POWER",
+}
+local TOKEN_TYPES = {}
+for ptype, token in pairs(POWER_TOKENS) do TOKEN_TYPES[token] = ptype end
+ns.POWER_TOKENS = POWER_TOKENS
+
+local POWER_NAMES_EN = {
+    MANA = "Mana", RAGE = "Rage", FOCUS = "Focus", ENERGY = "Energy", RUNIC_POWER = "Runic Power",
+}
+
+-- Lokalisierter Name der Ressource (Blizzards globale Strings MANA, RAGE, ENERGY, ...)
+function ns.GetPowerName(ptype)
+    local token = POWER_TOKENS[ptype] or "MANA"
+    local s = _G[token]
+    if type(s) == "string" and s ~= "" then return s end
+    return POWER_NAMES_EN[token]
+end
+
+-- Nachkommastelle nur unterhalb dieser Anzahl (darüber wird die Zahl zu breit für den Button)
+local DECIMAL_LIMIT = 10
+ns.DECIMAL_LIMIT = DECIMAL_LIMIT
 
 ns.ICON = "Interface\\AddOns\\RemainingCastCount\\Art\\Logo-Icon"
 
@@ -17,7 +47,8 @@ ns.defaults = {
     rankThresholds = {}, -- [spellID] = n -> eigener Wert für einen Rang (nur mit showRanks)
     showRanks    = false, -- Ränge in der Liste einzeln schaltbar   -- [Zaubername] = true  -> wird nicht angezeigt (gilt für alle Ränge)
     fontSize     = 14,
-    showZero     = true, -- "0" in Rot anzeigen, wenn das Mana nicht mehr reicht
+    showZero     = true, -- "0" in Rot anzeigen, wenn die Ressource nicht mehr reicht
+    showDecimals = false, -- unter 10 eine Nachkommastelle zeigen (z. B. 2.5)
     minimap      = true,
     minimapAngle = 220,
     maxCount     = 50,
@@ -53,9 +84,16 @@ function ns.GetSpellIcon(spellID)
 end
 
 -- Letzte lesbare Kosten pro Zauber (Fallback, falls das Spiel Werte im Kampf verschleiert)
+-- [spellID] = { Kosten, Ressourcentyp }
 local costCache = {}
 
-local function ReadManaCost(spellID)
+local function CostType(c)
+    if c.type ~= nil and POWER_TOKENS[c.type] then return c.type end
+    return c.name and TOKEN_TYPES[c.name] or nil
+end
+
+-- Erste Kosten in einer unterstützten Ressource: Kosten, Ressourcentyp
+local function ReadCost(spellID)
     local costs
     if C_Spell and C_Spell.GetSpellPowerCost then
         costs = C_Spell.GetSpellPowerCost(spellID)
@@ -64,32 +102,41 @@ local function ReadManaCost(spellID)
     end
     if not costs then return 0 end
     for _, c in ipairs(costs) do
-        if c.type == MANA or c.name == "MANA" then
+        local ptype = CostType(c)
+        if ptype then
             local v = c.cost
             if (not v or v == 0) and c.minCost and c.minCost > 0 then
                 v = c.minCost
             end
             if (not v or v == 0) and c.costPercent and c.costPercent > 0 then
-                v = floor(UnitPowerMax("player", MANA) * c.costPercent / 100)
+                v = floor(UnitPowerMax("player", ptype) * c.costPercent / 100)
             end
-            return v or 0
+            return v or 0, ptype
         end
     end
     return 0
 end
 
--- Fallback: Kosten aus dem Tooltip lesen ("35 Mana")
-local function ReadManaCostFromTooltip(spellID)
+local function EscapePattern(str)
+    return (str:gsub("%p", "%%%0"))
+end
+
+-- Fallback: Kosten aus dem Tooltip lesen ("35 Mana", "15 Wut", "40 Energie")
+local function ReadCostFromTooltip(spellID)
     if not (C_TooltipInfo and C_TooltipInfo.GetSpellByID) then return nil end
     local data = C_TooltipInfo.GetSpellByID(spellID)
     if not data or not data.lines then return nil end
     for _, line in ipairs(data.lines) do
         for _, text in ipairs({ line.leftText, line.rightText }) do
             if type(text) == "string" and not IsSecret(text) then
-                local num = text:match("^%s*([%d%.,]+)%s+Mana")
-                if num then
-                    num = tonumber((num:gsub("[%.,]", "")))
-                    if num and num > 0 then return num end
+                for ptype, token in pairs(POWER_TOKENS) do
+                    for _, pname in ipairs({ ns.GetPowerName(ptype), POWER_NAMES_EN[token] }) do
+                        local num = text:match("^%s*([%d%.,]+)%s+" .. EscapePattern(pname))
+                        if num then
+                            num = tonumber((num:gsub("[%.,]", "")))
+                            if num and num > 0 then return num, ptype end
+                        end
+                    end
                 end
             end
         end
@@ -99,30 +146,27 @@ end
 
 ns.lastCostError = {}
 
-function ns.GetManaCost(spellID)
+-- Kosten und Ressourcentyp eines Zaubers (nil, wenn unbekannt; 0, wenn kostenlos)
+function ns.GetSpellCost(spellID)
     if not spellID then return nil end
-    local ok, cost = pcall(ReadManaCost, spellID)
+    local ok, cost, ptype = pcall(ReadCost, spellID)
     if ok and cost ~= nil and not IsSecret(cost) and cost > 0 then
-        costCache[spellID] = cost
-        return cost
+        costCache[spellID] = { cost, ptype }
+        return cost, ptype
     end
     ns.lastCostError[spellID] = not ok and tostring(cost) or (IsSecret(cost) and "secret") or nil
 
-    local ok2, tipCost = pcall(ReadManaCostFromTooltip, spellID)
+    local ok2, tipCost, tipType = pcall(ReadCostFromTooltip, spellID)
     if ok2 and tipCost then
-        costCache[spellID] = tipCost
-        return tipCost
+        costCache[spellID] = { tipCost, tipType }
+        return tipCost, tipType
     end
 
+    local cached = costCache[spellID]
+    if cached then return cached[1], cached[2] end
     if ok and cost ~= nil and not IsSecret(cost) then
-        return costCache[spellID] or cost
+        return cost, ptype
     end
-    return costCache[spellID]
-end
-
-local function GetPlayerMana()
-    local ok, power = pcall(UnitPower, "player", MANA)
-    if ok and power ~= nil and not IsSecret(power) then return power end
     return nil
 end
 
@@ -301,10 +345,23 @@ local function SetupFont(fs, scale)
 end
 ns.SetupFont = SetupFont
 
-local function ApplyColor(fs, k)
-    if ns.db.warnColors and k == 0 then
+-- Alle Anzahlen werden in Zehnteln gerechnet: 25 = 2,5 Zauber
+
+-- Text zu einer Anzahl in Zehnteln; Nachkommastelle nur mit Option und unter DECIMAL_LIMIT
+local function FormatCount(tenths, plus)
+    local whole = floor(tenths / 10)
+    if plus then return whole .. "+" end
+    if ns.db.showDecimals and tenths > 0 and tenths < DECIMAL_LIMIT * 10 then
+        return ("%d%s%d"):format(whole, DECIMAL_SEPERATOR or ".", tenths % 10)
+    end
+    return tostring(whole)
+end
+ns.FormatCount = FormatCount
+
+local function ApplyColor(fs, tenths)
+    if ns.db.warnColors and tenths < 10 then
         fs:SetTextColor(1, 0.2, 0.2)
-    elseif ns.db.warnColors and k <= 2 then
+    elseif ns.db.warnColors and tenths < 30 then
         fs:SetTextColor(1, 0.82, 0)
     else
         local c = ns.db.color
@@ -373,10 +430,7 @@ function ns.LayoutHolder(button, h, scale, extraY)
 
     if h.text then AnchorText(h.text, h) end
     if h.clips then
-        for k = 0, #h.clips do
-            local c = h.clips[k]
-            if c then AnchorText(c.text, h) end
-        end
+        for i = 1, #h.clips do AnchorText(h.clips[i].text, h) end
     end
 end
 
@@ -429,108 +483,125 @@ local function GetClip(h, k)
     return clip
 end
 
--- Max. Anzahl, die gezeichnet wird (bestimmt die Zahl der Schwellen-Leisten)
-local function GetCap(cost)
-    local limit = ns.db.maxCount or 50
-    local ok, maxMana = pcall(UnitPowerMax, "player", MANA)
-    if ok and type(maxMana) == "number" and not IsSecret(maxMana) and maxMana > 0 then
-        local c = floor(maxMana / cost)
-        if c < 1 then c = 1 end
-        if c <= limit then return c, false end
+-- Höchste Stufe in Zehnteln, die gezeichnet wird (bestimmt die Zahl der Schwellen-Leisten).
+-- plus = true: die oberste Stufe sammelt alles darüber ("50+").
+local function GetCap(cost, ptype, threshold)
+    local dec = ns.db.showDecimals
+    local limit = (ns.db.maxCount or 50) * 10
+    local cap, plus = limit, true
+    local ok, maxPower = pcall(UnitPowerMax, "player", ptype)
+    if ok and type(maxPower) == "number" and not IsSecret(maxPower) and maxPower > 0 then
+        local c = floor(maxPower * 10 / cost)
+        if not dec or c >= DECIMAL_LIMIT * 10 then c = floor(c / 10) * 10 end
+        if c < 10 then c = 10 end
+        if c <= limit then cap, plus = c, false end
     end
-    return limit, true
+    -- Mit Schwelle reicht eine Stufe darüber: sie sammelt alles Höhere und bleibt verborgen
+    if threshold and threshold * 10 < cap then cap, plus = (threshold + 1) * 10, true end
+    return cap, plus
 end
 
-local function ConfigureBands(h, cost, threshold)
-    local cap, plus = GetCap(cost)
-    -- Mit Schwelle reicht eine Stufe darüber: sie sammelt alles Höhere und bleibt verborgen
-    if threshold and threshold < cap then cap, plus = threshold + 1, true end
-    if h.cfgCost == cost and h.cfgCap == cap and h.cfgPlus == plus and h.cfgThreshold == threshold
-        and h.cfgSize == ns.db.fontSize and h.cfgZero == ns.db.showZero
-        and h.cfgColor == ColorKey() then
-        return
+-- Stufen in Zehnteln: mit Nachkommastelle 0, 1, ..., 99 und ab 10 ganze Zahlen, sonst 0, 10, 20, ...
+local function BuildLevels(cap)
+    local levels, t = {}, 0
+    local step = ns.db.showDecimals and 1 or 10
+    while t <= cap do
+        levels[#levels + 1] = t
+        t = t + ((t >= DECIMAL_LIMIT * 10) and 10 or step)
     end
+    return levels
+end
 
-    for k = 1, cap do
-        local bar = GetBar(h, k)
-        bar:SetMinMaxValues(cost * k - 1, cost * k)
+local function ConfigureBands(h, cost, ptype, threshold)
+    local cap, plus = GetCap(cost, ptype, threshold)
+    local key = table.concat({ cost, ptype, cap, tostring(plus), tostring(threshold), ns.db.fontSize,
+        tostring(ns.db.showZero), tostring(ns.db.showDecimals), ColorKey() }, ":")
+    if h.cfgKey == key then return end
+
+    -- Leiste i ist voll, sobald die Ressource für Stufe i+1 reicht
+    local levels = BuildLevels(cap)
+    local n = #levels
+    for i = 1, n - 1 do
+        local bar = GetBar(h, i)
+        local need = ceil(cost * levels[i + 1] / 10)
+        bar:SetMinMaxValues(need - 1, need)
         bar:Show()
     end
-    for k = cap + 1, #h.bars do h.bars[k]:Hide() end
+    for i = n, #h.bars do h.bars[i]:Hide() end
 
-    for k = 0, cap do
-        local clip = GetClip(h, k)
+    for i = 1, n do
+        local t = levels[i]
+        local clip = GetClip(h, i)
         clip:ClearAllPoints()
         clip:SetPoint("TOP", h, "TOP")
         clip:SetPoint("BOTTOM", h, "BOTTOM")
-        -- rechte Kante: Schwelle k erreicht?
-        if k == 0 then
+        -- rechte Kante: Stufe i erreicht?
+        if i == 1 then
             clip:SetPoint("RIGHT", h, "RIGHT")
         else
-            clip:SetPoint("RIGHT", h.bars[k]:GetStatusBarTexture(), "RIGHT")
+            clip:SetPoint("RIGHT", h.bars[i - 1]:GetStatusBarTexture(), "RIGHT")
         end
-        -- linke Kante: Schwelle k+1 erreicht?
-        if k == cap then
+        -- linke Kante: Stufe i+1 erreicht?
+        if i == n then
             clip:SetPoint("LEFT", h, "LEFT")
         else
-            clip:SetPoint("LEFT", h.bars[k + 1]:GetStatusBarTexture(), "RIGHT")
+            clip:SetPoint("LEFT", h.bars[i]:GetStatusBarTexture(), "RIGHT")
         end
         SetupFont(clip.text)
-        clip.text:SetText((k == cap and plus) and (k .. "+") or tostring(k))
-        ApplyColor(clip.text, k)
-        clip:SetShown((k > 0 or ns.db.showZero) and (not threshold or k <= threshold))
+        clip.text:SetText(FormatCount(t, plus and i == n))
+        ApplyColor(clip.text, t)
+        clip:SetShown((t >= 10 or ns.db.showZero) and (not threshold or t < (threshold + 1) * 10))
     end
-    for k = cap + 1, #h.clips do h.clips[k]:Hide() end
-    -- Index 0 liegt nicht im Array-Teil, deshalb separat behandeln
-    if h.clips[0] then h.clips[0]:SetShown(ns.db.showZero) end
+    for i = n + 1, #h.clips do h.clips[i]:Hide() end
 
-    h.cfgCost, h.cfgCap, h.cfgPlus, h.cfgThreshold = cost, cap, plus, threshold
-    h.cfgSize, h.cfgZero, h.cfgColor = ns.db.fontSize, ns.db.showZero, ColorKey()
+    h.cfgKey, h.cfgBars = key, n - 1
 end
 
 local function HideBands(h)
-    for k = 0, #h.clips do
-        if h.clips[k] then h.clips[k]:Hide() end
-    end
-    for k = 1, #h.bars do h.bars[k]:Hide() end
-    h.cfgCost = nil
+    for i = 1, #h.clips do h.clips[i]:Hide() end
+    for i = 1, #h.bars do h.bars[i]:Hide() end
+    h.cfgKey, h.cfgBars = nil, nil
 end
 
-local function UpdateButton(button, mana, rawMana)
-    local cost, threshold
-    if rawMana ~= nil then
-        local spellID = GetButtonSpell(button)
-        if spellID and ns.IsSpellShown(spellID) then
-            local c = ns.GetManaCost(spellID)
-            if c and c > 0 then cost, threshold = c, ns.GetThreshold(spellID) end
+local function UpdateButton(button, getPower)
+    local cost, ptype, threshold, power, rawPower
+    local spellID = GetButtonSpell(button)
+    if spellID and ns.IsSpellShown(spellID) then
+        local c, pt = ns.GetSpellCost(spellID)
+        if c and c > 0 then
+            cost, ptype, threshold = c, pt or MANA, ns.GetThreshold(spellID)
+            power, rawPower = getPower(ptype)
         end
     end
 
-    if not cost then
+    if rawPower == nil then
         if button.RCCHolder then button.RCCHolder:Hide() end
         return
     end
 
     local h = GetHolder(button)
 
-    if mana then
-        -- Mana ist lesbar: einfach rechnen
+    if power then
+        -- Ressource ist lesbar: einfach rechnen
         HideBands(h)
-        local count = floor(mana / cost)
-        if (count > 0 or ns.db.showZero) and (not threshold or count <= threshold) then
+        local tenths = floor(power * 10 / cost)
+        if not ns.db.showDecimals or tenths >= DECIMAL_LIMIT * 10 then
+            tenths = floor(tenths / 10) * 10
+        end
+        if (tenths >= 10 or ns.db.showZero) and (not threshold or tenths < (threshold + 1) * 10) then
             SetupFont(h.text)
-            h.text:SetText(count)
-            ApplyColor(h.text, count)
+            h.text:SetText(FormatCount(tenths))
+            ApplyColor(h.text, tenths)
             h.text:Show()
         else
             h.text:Hide()
         end
     else
-        -- Mana ist ein Secret Value: Schwellen-Leisten
+        -- Ressource ist ein Secret Value: Schwellen-Leisten
         h.text:Hide()
-        ConfigureBands(h, cost, threshold)
-        for k = 1, h.cfgCap do
-            h.bars[k]:SetValue(rawMana)
+        ConfigureBands(h, cost, ptype, threshold)
+        for i = 1, h.cfgBars do
+            h.bars[i]:SetValue(rawPower)
         end
     end
     h:Show()
@@ -538,19 +609,28 @@ end
 
 function ns.UpdateAll()
     if not ns.db then return end
-    local mana, rawMana
-    if ns.db.enabled then
-        local ok, v = pcall(UnitPower, "player", MANA)
-        if ok and v ~= nil then
-            rawMana = v
-            if not IsSecret(v) then mana = v end
+    -- Ressourcen erst bei Bedarf und nur einmal pro Durchlauf lesen
+    local cache, anySecret = {}, false
+    local function getPower(ptype)
+        local e = cache[ptype]
+        if not e then
+            e = {}
+            if ns.db.enabled then
+                local ok, v = pcall(UnitPower, "player", ptype)
+                if ok and v ~= nil then
+                    e.raw = v
+                    if IsSecret(v) then anySecret = true else e.value = v end
+                end
+            end
+            cache[ptype] = e
         end
+        return e.value, e.raw
     end
-    ns.manaIsSecret = rawMana ~= nil and mana == nil
     for i = 1, #buttons do
-        local ok, err = pcall(UpdateButton, buttons[i], mana, rawMana)
+        local ok, err = pcall(UpdateButton, buttons[i], getPower)
         if not ok then ns.lastUpdateError = err end
     end
+    ns.powerIsSecret = anySecret
 end
 
 local pending = false
@@ -585,15 +665,26 @@ end
 ---------------------------------------------------------------------------
 -- Slash-Befehl & Addon-Icon
 ---------------------------------------------------------------------------
+local function ShowValue(ok, v)
+    if not ok then return "error" end
+    return IsSecret(v) and "SECRET" or tostring(v)
+end
+
 local function Debug()
     local p = ns.Print
     CollectButtons()
-    local okMana, rawMana = pcall(UnitPower, "player", MANA)
-    p(("Buttons found: %d | Mana: %s (%s) | enabled: %s"):format(
-        #buttons,
-        okMana and (IsSecret(rawMana) and "SECRET" or tostring(rawMana)) or ("error: " .. tostring(rawMana)),
-        tostring(GetPlayerMana()),
-        tostring(ns.db.enabled)))
+    -- nur Ressourcen, die die Figur hat (Maximum > 0 oder verschleiert)
+    local powers = {}
+    for ptype, token in pairs(POWER_TOKENS) do
+        local okMax, maxPower = pcall(UnitPowerMax, "player", ptype)
+        if okMax and maxPower ~= nil and (IsSecret(maxPower) or maxPower > 0) then
+            powers[#powers + 1] = ("%s=%s/%s"):format(token,
+                ShowValue(pcall(UnitPower, "player", ptype)), ShowValue(okMax, maxPower))
+        end
+    end
+    p(("Buttons found: %d | Power: %s | enabled: %s | decimals: %s"):format(
+        #buttons, #powers > 0 and table.concat(powers, ", ") or "none",
+        tostring(ns.db.enabled), tostring(ns.db.showDecimals)))
 
     local src = {}
     for k, v in pairs(ns.buttonSources) do src[#src + 1] = k .. "=" .. v end
@@ -605,15 +696,15 @@ local function Debug()
         local spellID = b:IsVisible() and GetButtonSpell(b)
         if spellID then
             local slot = GetActionSlot(b)
-            local cost = ns.GetManaCost(spellID)
+            local cost, ptype = ns.GetSpellCost(spellID)
             local err = ns.lastCostError[spellID]
             local name = b:GetName() or (b:GetParent() and b:GetParent():GetName() and (b:GetParent():GetName() .. ".<unnamed>")) or tostring(b)
-            p(("%s | slot=%s lab=%s | spell=%s (%s) | cost=%s%s | on=%s | threshold=%s | display=%s"):format(
+            p(("%s | slot=%s lab=%s | spell=%s (%s) | cost=%s %s%s | on=%s | threshold=%s | display=%s"):format(
                 name, tostring(slot), tostring(b._state_type),
                 tostring(spellID), tostring(ns.GetSpellName(spellID)),
-                tostring(cost), err and (" [API: " .. err .. "]") or "",
+                tostring(cost), tostring(POWER_TOKENS[ptype] or ptype), err and (" [API: " .. err .. "]") or "",
                 tostring(ns.IsSpellShown(spellID)), tostring(ns.GetThreshold(spellID)),
-                b.RCCHolder and (b.RCCHolder:IsVisible() and ("visible, steps=" .. tostring(b.RCCHolder.cfgCap)) or "hidden") or "none"))
+                b.RCCHolder and (b.RCCHolder:IsVisible() and ("visible, bars=" .. tostring(b.RCCHolder.cfgBars)) or "hidden") or "none"))
             shown = shown + 1
             if shown >= 10 then break end
         end
@@ -621,9 +712,7 @@ local function Debug()
     if shown == 0 then p("No visible action buttons with spells found.") end
     ns.lastUpdateError = nil
     ns.UpdateAll()
-    local okMax, maxMana = pcall(UnitPowerMax, "player", MANA)
-    p(("Mode: %s | Max mana: %s"):format(ns.manaIsSecret and "secret (threshold bars)" or "direct",
-        okMax and (IsSecret(maxMana) and "SECRET" or tostring(maxMana)) or "error"))
+    p("Mode: " .. (ns.powerIsSecret and "secret (threshold bars)" or "direct"))
     if ns.lastUpdateError then p("Update error: " .. tostring(ns.lastUpdateError)) end
 end
 
@@ -699,7 +788,7 @@ f:SetScript("OnEvent", function(self, event, arg1, arg2)
         return
     end
 
-    if event == "UNIT_POWER_FREQUENT" and arg2 ~= "MANA" then
+    if event == "UNIT_POWER_FREQUENT" and not TOKEN_TYPES[arg2] then
         return
     end
 

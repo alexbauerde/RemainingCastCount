@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 (2026-12-08)
+
+- Rage and energy: spells that cost rage or energy (warrior, rogue, druid forms) now show
+  their count too. The spell list shows each spell's cost with its resource.
+- New option "Show decimals": below 10 the count shows one decimal place (e.g. 2.5), so you
+  see how close you are to the next cast. From 10 up the number stays whole. Off by default.
+
 ## 1.0.1 (2026-10-11)
 
 - New addon icon (a mana drop with a count) in the addon list, the addon compartment and on

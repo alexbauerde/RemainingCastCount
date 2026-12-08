@@ -83,15 +83,16 @@ function ns.CollectSpells(withRanks)
 
     local result = {}
     for _, e in ipairs(list) do
-        e.cost = ns.GetManaCost(e.spellID) or 0
+        local cost, ptype = ns.GetSpellCost(e.spellID)
+        e.cost, e.powerType = cost or 0, ptype
         if e.cost > 0 then
             if withRanks then
                 for i, r in ipairs(e.ranks) do
-                    local cost = ns.GetManaCost(r.spellID) or 0
-                    if cost > 0 then
+                    local rCost, rType = ns.GetSpellCost(r.spellID)
+                    if rCost and rCost > 0 then
                         result[#result + 1] = {
                             name = e.name, spellID = r.spellID, icon = r.icon or e.icon,
-                            cost = cost, isRank = true, allIDs = e.allIDs,
+                            cost = rCost, powerType = rType, isRank = true, allIDs = e.allIDs,
                             rank = r.rank or ((#e.ranks > 1) and ("#" .. i) or nil),
                         }
                     end
@@ -162,8 +163,9 @@ local function RefreshPreview()
 
     local fs = previewHolder.text
     ns.SetupFont(fs, PREVIEW_SCALE)
-    fs:SetText("5")
-    ns.ApplyColor(fs, 5)
+    -- Anzahl in Zehnteln: 4,5 mit Nachkommastelle, sonst 4
+    fs:SetText(ns.FormatCount(45))
+    ns.ApplyColor(fs, 45)
     previewHolder.lKey = nil
     ns.LayoutHolder(previewBtn, previewHolder, PREVIEW_SCALE, 0)
 
@@ -375,12 +377,16 @@ local function BuildPanel()
         function() return ns.db.showRanks end, function(v) ns.db.showRanks = v; ns.RefreshOptionsList() end)
     c4:SetPoint("LEFT", c3, "RIGHT", 140, 0)
 
-    checks = { c1, c2, c3, c4 }
+    local c5 = CreateCheck(panel, L.SHOW_DECIMALS, L.SHOW_DECIMALS_TIP,
+        function() return ns.db.showDecimals end, function(v) ns.db.showDecimals = v; RefreshPreview() end)
+    c5:SetPoint("TOPLEFT", c3, "BOTTOMLEFT", 0, -2)
+
+    checks = { c1, c2, c3, c4, c5 }
     BuildPreview()
 
     -- Schriftgröße
     local fontTitle = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    fontTitle:SetPoint("TOPLEFT", c3, "BOTTOMLEFT", 4, -10)
+    fontTitle:SetPoint("TOPLEFT", c5, "BOTTOMLEFT", 4, -10)
     fontTitle:SetText(L.FONT_SIZE)
 
     local minus = CreateButton(panel, "-", 24, function()
@@ -588,7 +594,7 @@ function ns.RefreshOptionsList()
         row.allIDs = e.allIDs
         row.icon:SetTexture(e.icon or 134400)
         row.name:SetText(e.rank and (e.name .. "  |cff9d9d9d" .. e.rank .. "|r") or e.name)
-        row.cost:SetText(e.cost > 0 and (e.cost .. " " .. L.MANA) or ("|cff808080" .. L.NO_MANA_COST .. "|r"))
+        row.cost:SetText(e.cost > 0 and (e.cost .. " " .. ns.GetPowerName(e.powerType)) or ("|cff808080" .. L.NO_COST .. "|r"))
         row.check:SetChecked(not ns.db.disabled[e.name]
             and not (e.isRank and ns.db.disabledRanks[e.spellID]))
         FillThreshold(row)

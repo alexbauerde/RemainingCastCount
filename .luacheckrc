@@ -14,6 +14,7 @@ read_globals = {
     "BackdropTemplateMixin",
     "BOOKTYPE_SPELL",
     "CreateFrame",
+    "DECIMAL_SEPERATOR",
     "C_Spell",
     "C_SpellBook",
     "C_Timer",

@@ -2,7 +2,7 @@
 
 # RemainingCastCount
 
-Shows on your action buttons how many times you can still cast each spell with your current mana. Requires WoW: Forever (interface 16001).
+Shows on your action buttons how many times you can still cast each spell with your current mana, rage or energy. Requires WoW: Forever (interface 16001).
 
 <img src="docs/screenshots/action-buttons.png" alt="Two action buttons: Lightning Bolt shows 15 casts left, Earth Shock shows 7">
 
@@ -12,7 +12,8 @@ Shows on your action buttons how many times you can still cast each spell with y
 
 ## Features
 
-- A number on every action button with a mana spell: how many casts your current mana still pays for.
+- A number on every action button with a mana, rage or energy spell: how many casts your current resource still pays for.
+- Optional decimals: below 10 the number shows one decimal place (e.g. 2.5), so you see how close the next cast is.
 - Warning colors: 0 in red, 1–2 in yellow (can be turned off).
 - Works with the Blizzard action bars and with LibActionButton bars (Bartender, ElvUI and others).
 - Turn the number off for single spells, or for single spell ranks.
